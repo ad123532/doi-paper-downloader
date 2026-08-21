@@ -1,0 +1,12 @@
+{
+  "save_path": "",
+  "naming_pattern": "{title}",
+  "request_interval": 1,
+  "max_retries": 2,
+  "timeout": 20,
+  "concurrent_downloads": 3,
+  "speed_limit": 0,
+  "theme": "light",
+  "auto_clear_cache": true,
+  "proxy": ""
+}

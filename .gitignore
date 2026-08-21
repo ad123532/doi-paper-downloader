@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+
+# Runtime
+Python312/
+Launcher/
+
+# User config (contains personal paths)
+config.json
+
+# Logs
+*.log
+
+# OS
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Build
+build/
+dist/
+*.spec
+
+# Task-specific scripts
+batch_download_refs.py
+gen_report.py
+retry_failed.py
