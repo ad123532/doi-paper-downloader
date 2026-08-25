@@ -12,6 +12,7 @@
 import os
 import re
 import sys
+import json
 import time
 import shutil
 import tempfile
@@ -146,8 +147,9 @@ class DOIDownloader:
         self.session.headers.update(DEFAULT_HEADERS)
 
         proxy = settings.get("proxy", "")
+        self.proxies = {"http": proxy, "https": proxy} if proxy else {}
         if proxy:
-            self.session.proxies = {"http": proxy, "https": proxy}
+            self.session.proxies = self.proxies
 
         os.makedirs(get_cache_dir(), exist_ok=True)
 
@@ -1217,9 +1219,7 @@ class DOIDownloader:
                                 time.sleep(len(chunk) / (speed_limit * 1024))
                 resp.close()
 
-                if os.path.exists(save_path):
-                    os.remove(save_path)
-                os.rename(temp_path, save_path)
+                os.replace(temp_path, save_path)
 
                 final_size = os.path.getsize(save_path)
                 if final_size < 1024:
@@ -1291,9 +1291,7 @@ class DOIDownloader:
                 if os.path.exists(temp_path):
                     os.remove(temp_path)
                 return False, 0, f"内容验证失败: {reason}"
-            if os.path.exists(save_path):
-                os.remove(save_path)
-            os.rename(temp_path, save_path)
+            os.replace(temp_path, save_path)
             return True, downloaded, ""
         except Exception as e:
             return False, 0, str(e)[:100]
@@ -1316,12 +1314,12 @@ class DOIDownloader:
             for m in re.finditer(rb'\(([^)]{3,200})\)\s*Tj', data):
                 try:
                     text_chunks.append(m.group(1).decode('utf-8', errors='ignore'))
-                except:
+                except Exception:
                     pass
             for m in re.finditer(rb'\(([^)]{3,200})\)', data[:200000]):
                 try:
                     text_chunks.append(m.group(1).decode('utf-8', errors='ignore'))
-                except:
+                except Exception:
                     pass
             all_text = ' '.join(text_chunks).lower()
             suspicious = [
@@ -1386,7 +1384,7 @@ class DOIDownloader:
                 if sep in raw_authors:
                     first_author = raw_authors.split(sep)[0].strip()
                     break
-            first_author = first_author.split()[-1] if first_author else ''
+            first_author = first_author.split()[-1] if first_author.strip() else ''
         name_parts = {
             'title': meta.get('title', doi),
             'authors': first_author,
@@ -1717,13 +1715,18 @@ class DOIDownloader:
                 executor.submit(_query_oa, name, func): name
                 for name, func in oa_sources
             }
-            for future in as_completed(future_map, timeout=18):
-                try:
-                    name, (pdf_url, src_label) = future.result()
-                    if pdf_url:
-                        oa_results[name] = (pdf_url, src_label)
-                except Exception:
-                    pass
+            try:
+                for future in as_completed(future_map, timeout=15):
+                    try:
+                        name, (pdf_url, src_label) = future.result()
+                        if pdf_url:
+                            oa_results[name] = (pdf_url, src_label)
+                    except Exception:
+                        pass
+            except TimeoutError:
+                # 取消未完成的OA查询，避免无谓等待
+                for f in future_map:
+                    f.cancel()
 
         # 按原优先级顺序尝试下载
         for oa_name, _ in oa_sources:
@@ -1941,6 +1944,16 @@ class DOIDownloader:
         total_sources = len(self.sources)
         scihub_blocked = threading.Event()  # Sci-Hub验证码标志
         BATCH_SIZE = 8
+        meta_lock = threading.Lock()  # 保护combined_meta的并发访问
+
+        # 已知对闭源文献必定403的付费墙域名（OpenAlex确认closed时跳过）
+        _PAYWALL_DOMAINS = frozenset([
+            'onlinelibrary.wiley.com', 'www.tandfonline.com',
+            'www.sciencedirect.com', 'ieeexplore.ieee.org', 'dl.acm.org',
+            'journals.sagepub.com', 'www.emerald.com',
+            'www.worldscientific.com', 'www.ingentaconnect.com',
+            'www.liebertpub.com',
+        ])
 
         def _try_source(source_tmpl, idx):
             """尝试单个下载源，返回 (success, result_dict, scihub_blocked_flag)"""
@@ -1952,13 +1965,18 @@ class DOIDownloader:
             # Sci-Hub镜像：一旦遇到验证码，跳过所有后续镜像
             if 'sci-hub' in site_name and scihub_blocked.is_set():
                 return False, None, False
+            # OpenAlex确认闭源时，跳过必定403的付费墙域名
+            if self._oa_status_cache == "closed" and site_name in _PAYWALL_DOMAINS:
+                return False, None, False
             need_login = any(s in url for s in LOGIN_REQUIRED_SITES)
             login_tag = " [需登录]" if need_login else ""
             self._log(f"  [{idx}/{total_sources}] {site_name}{login_tag}", "info")
 
             # 每个线程使用独立session（curl_cffi session非线程安全）
-            from curl_cffi import requests as cf_requests
-            local_session = cf_requests.Session(impersonate="chrome120")
+            if _HAS_CURL_CFFI:
+                local_session = curl_requests.Session(impersonate="chrome120")
+            else:
+                local_session = curl_requests.Session()
             local_session.headers.update(DEFAULT_HEADERS)
             if self.proxies:
                 local_session.proxies.update(self.proxies)
@@ -1968,17 +1986,21 @@ class DOIDownloader:
                     if self._stop_flag.is_set():
                         return False, None, False
                     try:
-                        resp = local_session.get(url, timeout=(5, 12), allow_redirects=True)
+                        resp = local_session.get(url, timeout=(src_connect_timeout, src_timeout), allow_redirects=True)
                         if resp.status_code in (401, 403):
                             self._log(f"  → {site_name}: 访问被拒绝({resp.status_code})", "info")
+                            resp.close()
                             return False, None, False
                         if resp.status_code == 404:
                             self._log(f"  → {site_name}: 未找到(404)", "info")
+                            resp.close()
                             return False, None, False
                         if resp.status_code == 429:
+                            resp.close()
                             time.sleep(1)
                             continue
                         if resp.status_code != 200:
+                            resp.close()
                             if attempt < max_retries - 1:
                                 time.sleep(0.3)
                                 continue
@@ -2009,10 +2031,12 @@ class DOIDownloader:
                         if self._is_login_page(html, resp.url):
                             dm = re.match(r'https?://([^/]+)', resp.url)
                             self._log(f"  ⚠ {dm.group(1) if dm else site_name} 需要登录", "warning")
+                            resp.close()
                             return False, None, False
                         if self._is_captcha_page(html, resp.url):
                             self._log(f"  → {site_name}: 需要人机验证，跳过", "info")
                             sh = 'sci-hub' in site_name
+                            resp.close()
                             return False, None, sh
 
                         pdf_url = self._extract_pdf_url(html, resp.url)
@@ -2053,11 +2077,13 @@ class DOIDownloader:
                                         pass
 
                         if not pdf_url:
+                            resp.close()
                             return False, {'page_meta': page_meta}, False
 
                         self._log(f"  → {site_name}: 找到PDF，下载中...", "info")
                         save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta, page_meta))
                         ok, size, err = self._download_pdf(pdf_url, save_path, doi, session=local_session)
+                        resp.close()
                         if ok:
                             return True, {'filepath': save_path, 'size': size,
                                           'source': source_tmpl, 'page_meta': page_meta}, False
@@ -2075,6 +2101,8 @@ class DOIDownloader:
             return False, None, False
 
         # 分批并行尝试
+        src_timeout = self.settings.get("timeout", 20)
+        src_connect_timeout = min(8, max(5, src_timeout // 3))
         for batch_start in range(0, total_sources, BATCH_SIZE):
             if self._stop_flag.is_set():
                 result.error = "用户取消"
@@ -2086,6 +2114,12 @@ class DOIDownloader:
                 futures = {ex.submit(_try_source, src, idx): (src, idx)
                            for src, idx in zip(batch, batch_indices)}
                 for future in as_completed(futures):
+                    if self._stop_flag.is_set():
+                        for f in futures:
+                            f.cancel()
+                        ex.shutdown(wait=False, cancel_futures=True)
+                        result.error = "用户取消"
+                        return result
                     try:
                         success, data, sh_blocked = future.result()
                         if sh_blocked:
