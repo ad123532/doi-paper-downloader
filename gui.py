@@ -1212,10 +1212,11 @@ class App:
                 futures = {executor.submit(_download_one, doi): doi
                            for doi in self._active_pending}
                 for future in as_completed(futures):
-                    if any(d._stop_flag.is_set() for d in self.dlers):
-                        # 用户停止，取消未开始的任务
+                    if any(d._stop_flag.is_set() for d in list(self.dlers)):
+                        # 用户停止，取消未开始的任务并立即关闭线程池
                         for f in futures:
                             f.cancel()
+                        executor.shutdown(wait=False, cancel_futures=True)
                         break
                     try:
                         doi, result = future.result()
@@ -1331,15 +1332,29 @@ class App:
         self._refresh_tasks(); self._update_stats(); self._start_download()
 
     def _export(self):
+        from tkinter import StringVar
+        ft_var = StringVar(value="txt")
         fp = filedialog.asksaveasfilename(title="导出清单", defaultextension=".txt",
             filetypes=[("文本清单","*.txt"),("CSV表格","*.csv"),
-                       ("BibTeX","*.bib"),("GB/T 7714","*.txt")])
+                       ("BibTeX","*.bib"),("GB/T 7714","*.txt")],
+            typevariable=ft_var)
         if not fp: return
         try:
             if fp.endswith('.bib'):
                 self._export_bibtex(fp)
-            elif '7714' in fp:
+            elif 'GB/T 7714' in ft_var.get():
                 self._export_gbt7714_file(fp)
+            elif fp.endswith('.csv'):
+                with open(fp, 'w', encoding='utf-8-sig') as f:
+                    f.write("DOI,状态,标题,大小(KB),来源\n")
+                    for doi in self.dois:
+                        r = self.results.get(doi)
+                        if r:
+                            title = (r.title or '').replace(',', ';').replace('"', "'")[:60]
+                            src = r.source_used.split('/')[2] if r.source_used else ''
+                            f.write(f"{doi},{'成功' if r.success else '失败'},{title},"
+                                    f"{r.file_size/1024:.0f},{src}\n")
+                        else: f.write(f"{doi},等待中,,,\n")
             else:
                 with open(fp, 'w', encoding='utf-8') as f:
                     f.write("DOI\t状态\t标题\t大小\t来源\n")
@@ -1376,7 +1391,7 @@ class App:
             first_author = ''
             if authors:
                 first_author = authors.split(',')[0].split(';')[0].split(' and ')[0].strip()
-                first_author = first_author.split()[-1] if first_author else ''
+                first_author = first_author.split()[-1] if first_author.strip() else ''
             citekey = (first_author or 'ref') + (str(year) if year else '') + str(i)
             citekey = ''.join(c for c in citekey if c.isalnum())
 
@@ -1425,12 +1440,7 @@ class App:
         self._refresh_list_tab()
 
     def _export_gbt7714(self):
-        """Export the metadata already collected in a concise GB/T 7714 style."""
-        fp = filedialog.asksaveasfilename(title="Export GB/T 7714 references",
-                                          defaultextension=".txt",
-                                          filetypes=[("Text files", "*.txt")])
-        if not fp:
-            return
+        """导出为GB/T 7714格式到指定文件"""
         lines = []
         for doi in self.dois:
             result = self.results.get(doi)
@@ -1443,18 +1453,21 @@ class App:
             else:
                 authors, title = meta.authors, meta.title
                 journal, year = meta.journal, meta.year
-            author_text = authors or "Anonymous"
+            author_text = authors or "佚名"
             title = title or doi
-            journal = journal or "[Journal title unavailable]"
-            year = year or "n.d."
-            lines.append(f"{author_text}. {title}[J]. {journal}, {year}. DOI: {doi}.")
+            parts = [f"{author_text}. {title}[J]"]
+            if journal:
+                parts.append(journal)
+            if year:
+                parts.append(year)
+            lines.append(", ".join(parts) + f". DOI: {doi}.")
         try:
             with open(fp, "w", encoding="utf-8") as f:
                 f.write("\n".join(f"[{i}] {line}" for i, line in enumerate(lines, 1)))
-            messagebox.showinfo("Export complete", f"Exported {len(lines)} references.")
+            messagebox.showinfo("导出完成", f"已导出 {len(lines)} 条参考文献。")
         except Exception:
             logging.exception("GB/T 7714 export failed")
-            messagebox.showerror("Export error", "Could not write the reference file.")
+            messagebox.showerror("导出错误", "写入参考文献文件失败。")
 
     def _browse_path(self):
         p = filedialog.askdirectory(title="选择PDF保存文件夹")
@@ -1606,7 +1619,7 @@ class App:
             year = getattr(meta, 'year', '') or ''
         else:
             authors, title, journal, year = '', '', '', ''
-        citation = f"{authors or 'Anonymous'}. {title or doi}[J]. {journal or ''}, {year or ''}. DOI: {doi}."
+        citation = f"{authors or '佚名'}. {title or doi}[J]. {journal or ''}, {year or ''}. DOI: {doi}."
         self.root.clipboard_clear()
         self.root.clipboard_append(citation)
         self._set_status("已复制引用到剪贴板", "ok")
