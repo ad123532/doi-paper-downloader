@@ -19,7 +19,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, quote
+from urllib.parse import urljoin, quote, urlparse
 from config import DEFAULT_HEADERS, get_cache_dir, LOGIN_REQUIRED_SITES
 
 # ── 修复：curl_cffi/libcurl 不支持中文路径，将CA证书复制到无中文路径 ──
@@ -59,6 +59,99 @@ try:
     import requests as _std_requests
 except ImportError:
     _std_requests = None
+
+
+# ── 域名级熔断：同一域名在本进程内反复超时/被拒后快速跳过，避免每篇DOI重复等待 ──
+_DOMAIN_LOCK = threading.Lock()
+# domain -> {"net": int, "deny": int, "open_until": float}
+_DOMAIN_HEALTH = {}
+_DOMAIN_NET_THRESHOLD = 3      # 网络层失败(超时/连接/DNS/SSL)3次后短时熔断
+_DOMAIN_DENY_THRESHOLD = 3     # 403/429/反爬页3次后熔断更久
+_DOMAIN_TTL_NET = 300          # 网络熔断5分钟
+_DOMAIN_TTL_DENY = 1200        # 反爬熔断20分钟
+# 高价值OA/CDN域名：即使偶发超时也不做网络熔断（避免误伤慢但可用的源）
+_DOMAIN_NET_WHITELIST = frozenset([
+    'link.springer.com', 'mdpi-res.com', 'www.mdpi.com', 'www.frontiersin.org',
+    'journals.plos.org', 'www.nature.com', 'europepmc.org',
+    'www.ebi.ac.uk', 'pmc.ncbi.nlm.nih.gov', 'www.ncbi.nlm.nih.gov',
+    'api.openalex.org', 'api.unpaywall.org', 'api.crossref.org', 'doi.org',
+    'www.scielo.br', 'www.ncbi.nlm.nih.gov', 'cdn.elifesciences.org',
+])
+
+
+def _domain_of(url):
+    try:
+        return (urlparse(url).netloc or '').lower()
+    except Exception:
+        return ''
+
+
+def domain_circuit_open(url):
+    """该域名是否处于熔断打开状态（应直接跳过请求）"""
+    d = _domain_of(url)
+    if not d:
+        return False
+    with _DOMAIN_LOCK:
+        h = _DOMAIN_HEALTH.get(d)
+        return bool(h and h.get('open_until', 0) > time.time())
+
+
+def record_domain_outcome(url, kind):
+    """记录域名请求结果。kind: ok / net / deny / notfound"""
+    d = _domain_of(url)
+    if not d:
+        return
+    now = time.time()
+    with _DOMAIN_LOCK:
+        h = _DOMAIN_HEALTH.setdefault(d, {"net": 0, "deny": 0, "open_until": 0.0})
+        if kind == "ok":
+            h["net"] = 0
+            h["deny"] = 0
+            h["open_until"] = 0.0
+        elif kind == "net":
+            if d in _DOMAIN_NET_WHITELIST:
+                return
+            h["net"] += 1
+            if h["net"] >= _DOMAIN_NET_THRESHOLD:
+                h["open_until"] = now + _DOMAIN_TTL_NET
+        elif kind == "deny":
+            h["deny"] += 1
+            if h["deny"] >= _DOMAIN_DENY_THRESHOLD:
+                h["open_until"] = now + _DOMAIN_TTL_DENY
+        # notfound(404) 是文章级结果，不熔断域名
+
+
+# 闭源文献可安全跳过的 OA 出版商/索引/高校机构库主机特征
+_OA_ONLY_KEYWORDS = (
+    'europepmc', 'frontiersin', 'mdpi', 'nature.com', 'arxiv', 'biorxiv', 'medrxiv',
+    'ncbi.nlm.nih', 'plos.org', 'pnas.org', 'elifesciences', 'hindawi', 'degruyter',
+    'iopscience', 'journals.asm', 'chemrxiv', 'biologists.com', 'preprints.org',
+    'core.ac.uk', 'openaire', 'base-search', 'zenodo', 'figshare', 'datadryad',
+    'osf.io', 'hal.science', 'scielo', 'redalyc', 'ajol.info',
+    '.edu', '.ac.uk', '.edu.au', '.ac.nz', '.ac.jp', '.ac.kr', '.edu.cn',
+)
+
+
+def _is_oa_only_host(host):
+    h = (host or '').lower()
+    return any(k in h for k in _OA_ONLY_KEYWORDS)
+
+
+def _is_bare_doi_redirect(url):
+    """doi.org 链接只是跳转页，不是直接PDF，不应作为OA直链下载"""
+    d = _domain_of(url)
+    return d in ('doi.org', 'dx.doi.org')
+
+
+def _norm_pdf_url(url):
+    """规范化PDF URL用于去重（去fragment、末尾斜杠，host小写）"""
+    try:
+        p = urlparse(url)
+        host = (p.netloc or '').lower()
+        path = (p.path or '').rstrip('/')
+        return f"{host}{path}?{p.query}" if p.query else f"{host}{path}"
+    except Exception:
+        return (url or '').rstrip('/')
 
 
 def clean_doi(raw):
@@ -200,7 +293,7 @@ class DOIDownloader:
             r = self.session.get(
                 "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
                 params={"query": f"DOI:{doi}", "format": "json", "pageSize": 5},
-                timeout=15,
+                timeout=8,
             )
             if r.status_code != 200:
                 return None, None
@@ -933,6 +1026,25 @@ class DOIDownloader:
             pass
         return None
 
+    def _doi_registration_status(self, doi):
+        """快速判断DOI是否已在doi.org注册（不跟随到出版商，省时）。
+        返回 True=已注册(3xx/200)，False=明确404不存在，None=网络未知。"""
+        try:
+            r = self.session.get(
+                f"https://doi.org/{quote(doi, safe='/')}",
+                timeout=(5, 8), allow_redirects=False, stream=True,
+                headers={"Accept": "text/html,*/*"},
+            )
+            code = r.status_code
+            r.close()
+            if code == 404:
+                return False
+            if code in (301, 302, 303, 307, 308, 200):
+                return True
+            return None
+        except Exception:
+            return None
+
     def _extract_pdf_url(self, html, base_url):
         """从HTML页面中提取PDF下载链接"""
         _PDF_BLACKLIST = re.compile(
@@ -1132,6 +1244,10 @@ class DOIDownloader:
             'attention required',
             'just a moment',
             'checking your browser',
+            'making sure you',
+            'not a bot',
+            'proof-of-work',
+            'anubis',
             '请完成验证',
             '人机验证',
         ]
@@ -1141,18 +1257,21 @@ class DOIDownloader:
                 return True
         return False
 
-    def _download_pdf(self, url, save_path, doi, timeout_override=None, referer=None, retries=2, session=None):
+    def _download_pdf(self, url, save_path, doi, timeout_override=None, referer=None, retries=2, session=None, depth=0):
         """下载PDF，支持断点续传和速度限制。
         - timeout_override: 覆盖默认超时（秒），中文期刊等大文件建议120
         - referer: 自定义Referer头（文章页URL），不传则自动推断
         - retries: 失败重试次数
         - session: 可选的自定义session（多线程时传入独立session）
+        - depth: HTML中转页提取真实PDF的递归深度（内部使用，最多1次）
         """
         http = session or self.session
+        if domain_circuit_open(url):
+            return False, 0, "域名暂时不可达（已熔断，稍后自动恢复）"
         timeout = timeout_override or self.settings.get("timeout", 20)
-        # 大文件下载用(连接超时, 读取超时)元组
+        # 大文件下载用(连接超时, 读取超时)元组；连接超时收紧到6s，死链快速失败
         if timeout <= 60:
-            req_timeout = (8, timeout)
+            req_timeout = (6, timeout)
         else:
             req_timeout = (10, timeout)
         speed_limit = self.settings.get("speed_limit", 0)
@@ -1189,24 +1308,69 @@ class DOIDownloader:
 
                 resp = http.get(url, headers=headers, stream=True, timeout=req_timeout,
                                 allow_redirects=True)
+                final_url = getattr(resp, 'url', url) or url
                 if resp.status_code not in (200, 206):
                     if resp.status_code in (301, 302, 303, 307, 308):
                         pass  # allow_redirects should handle this
-                    elif resp.status_code == 403:
-                        # 403通常是反爬，重试无意义，直接返回
+                    elif resp.status_code in (401, 403, 429):
+                        # 反爬/限流：重试无意义，记录域名熔断信号后直接返回
+                        record_domain_outcome(final_url, 'deny')
                         resp.close()
-                        return False, 0, "HTTP 403 (访问被拒绝)"
+                        return False, 0, f"HTTP {resp.status_code} (访问被拒绝/限流)"
                     elif resp.status_code == 404:
+                        record_domain_outcome(final_url, 'notfound')
                         resp.close()
                         return False, 0, "HTTP 404 (未找到)"
                     else:
                         resp.close()
                         return False, 0, f"HTTP {resp.status_code}"
 
+                # 内容类型为HTML：通常是反爬/登录/中转页，读取有限内容识别，避免把整页HTML当PDF写盘
+                ctype = resp.headers.get('Content-Type', '').lower()
+                first_chunk = b''
+                if 'html' in ctype:
+                    try:
+                        first_chunk = next(resp.iter_content(65536), b'') or b''
+                    except StopIteration:
+                        first_chunk = b''
+                if 'html' in ctype and first_chunk[:5] != b'%PDF-':
+                    buf = bytearray(first_chunk)
+                    if len(buf) < 300000:
+                        try:
+                            for _hc in resp.iter_content(65536):
+                                if not _hc:
+                                    break
+                                buf.extend(_hc)
+                                if len(buf) >= 300000:
+                                    break
+                        except Exception:
+                            pass
+                    resp.close()
+                    html_text = ''
+                    if buf:
+                        html_text = bytes(buf).decode(resp.encoding or 'utf-8', errors='ignore')
+                    if html_text and (self._is_captcha_page(html_text, final_url)
+                                      or self._is_login_page(html_text, final_url)):
+                        record_domain_outcome(final_url, 'deny')
+                        return False, 0, "需要验证或机构登录，请用浏览器下载"
+                    # 普通落地页：尝试提取真实PDF链接，仅跟随一次防止循环
+                    if depth < 1 and html_text:
+                        real_pdf = self._extract_pdf_url(html_text, final_url)
+                        if real_pdf and real_pdf not in (url, final_url):
+                            return self._download_pdf(
+                                real_pdf, save_path, doi,
+                                timeout_override=timeout_override,
+                                referer=final_url, retries=retries,
+                                session=session, depth=depth + 1)
+                    return False, 0, "返回HTML页面而非PDF"
+
                 mode = 'ab' if (existing_size > 0 and resp.status_code == 206) else 'wb'
                 downloaded = existing_size if mode == 'ab' else 0
 
                 with open(temp_path, mode) as f:
+                    if first_chunk:
+                        f.write(first_chunk)
+                        downloaded += len(first_chunk)
                     for chunk in resp.iter_content(chunk_size=262144):
                         if self._stop_flag.is_set():
                             resp.close()
@@ -1237,16 +1401,22 @@ class DOIDownloader:
                     os.remove(save_path)
                     return False, 0, f"内容验证失败: {reason}"
 
+                record_domain_outcome(final_url, "ok")
                 return True, final_size, ""
 
             except Exception as e:
                 err_str = str(e)
-                if "timed out" in err_str.lower() or "timeout" in err_str.lower():
+                low = err_str.lower()
+                if any(k in low for k in ("timed out", "timeout", "connection", "curl:",
+                                         "ssl", "resolve", "dns", "failed to perform",
+                                         "couldn't connect", "could not connect")):
+                    record_domain_outcome(url, "net")
+                if "timed out" in low or "timeout" in low:
                     if attempt < retries:
                         time.sleep(1)
                         continue
                     return False, 0, "下载超时"
-                if "connection" in err_str.lower():
+                if "connection" in low:
                     if attempt < retries:
                         time.sleep(1)
                         continue
@@ -1588,6 +1758,15 @@ class DOIDownloader:
                 except Exception:
                     pass
 
+        # 1.5 无效DOI快速失败：非中文且Crossref无记录时，用doi.org状态权威确认（404即未注册）
+        if not self._is_chinese_doi(doi) and not cr_meta:
+            reg = self._doi_registration_status(doi)
+            if reg is False:
+                result.error = "DOI不存在或无法解析，请核对后重试"
+                result.landing_url = f"https://doi.org/{doi}"
+                self._log("  ✗ doi.org 返回404，该DOI未注册，跳过全部下载源", "error")
+                return result
+
         # 2. arXiv 直连
         arxiv_match = re.match(r'10\.48550/arXiv[./](\d{4}\.\d{4,5})', doi, re.I)
         if arxiv_match:
@@ -1710,23 +1889,36 @@ class DOIDownloader:
                 except Exception:
                     pass
 
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            future_map = {
-                executor.submit(_query_oa, name, func): name
-                for name, func in oa_sources
-            }
-            try:
-                for future in as_completed(future_map, timeout=15):
-                    try:
-                        name, (pdf_url, src_label) = future.result()
-                        if pdf_url:
-                            oa_results[name] = (pdf_url, src_label)
-                    except Exception:
-                        pass
-            except TimeoutError:
-                # 取消未完成的OA查询，避免无谓等待
-                for f in future_map:
-                    f.cancel()
+        oa_executor = ThreadPoolExecutor(max_workers=5)
+        future_map = {
+            oa_executor.submit(_query_oa, name, func): name
+            for name, func in oa_sources
+        }
+        try:
+            for future in as_completed(future_map, timeout=9):
+                try:
+                    name, (pdf_url, src_label) = future.result()
+                    if pdf_url and not _is_bare_doi_redirect(pdf_url):
+                        oa_results[name] = (pdf_url, src_label)
+                except Exception:
+                    pass
+        except TimeoutError:
+            pass
+        finally:
+            # 不等待慢API线程（如Europe PMC检索），避免退出线程池时被拖到超时
+            oa_executor.shutdown(wait=False, cancel_futures=True)
+
+        # 候选URL去重（OpenAlex主候选/备用、各API之间可能重复）
+        attempted_pdf_urls = set()
+
+        def _try_candidate(pdf_url, label):
+            """下载一个OA候选直链，单次尝试、不重试（还有其他候选/源）"""
+            norm = _norm_pdf_url(pdf_url)
+            if norm in attempted_pdf_urls or domain_circuit_open(pdf_url):
+                return False, 0, "重复或熔断"
+            attempted_pdf_urls.add(norm)
+            save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta))
+            return self._download_pdf(pdf_url, save_path, doi, retries=0)
 
         # 按原优先级顺序尝试下载
         for oa_name, _ in oa_sources:
@@ -1737,11 +1929,10 @@ class DOIDownloader:
                 continue
             pdf_url, src_label = oa_results[oa_name]
             self._log(f"  → {src_label}: 下载中...", "info")
-            save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta))
-            ok, size, err = self._download_pdf(pdf_url, save_path, doi)
+            ok, size, err = _try_candidate(pdf_url, src_label)
             if ok:
                 result.success = True
-                result.filepath = save_path
+                result.filepath = os.path.join(save_dir, self._make_filename(doi, combined_meta))
                 result.file_size = size
                 result.source_used = pdf_url
                 if not result.title:
@@ -1756,12 +1947,13 @@ class DOIDownloader:
             for extra_url, extra_label in self._oa_extra_urls:
                 if self._stop_flag.is_set():
                     break
+                if _is_bare_doi_redirect(extra_url):
+                    continue
                 self._log(f"  → {extra_label}备用: 下载中...", "info")
-                save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta))
-                ok, size, err = self._download_pdf(extra_url, save_path, doi)
+                ok, size, err = _try_candidate(extra_url, extra_label)
                 if ok:
                     result.success = True
-                    result.filepath = save_path
+                    result.filepath = os.path.join(save_dir, self._make_filename(doi, combined_meta))
                     result.file_size = size
                     result.source_used = extra_url
                     if not result.title:
@@ -1940,11 +2132,12 @@ class DOIDownloader:
                 except Exception:
                     pass
 
-        # 8. URL模板分批并行尝试（每批5个源同时请求，大幅提速）
+        # 8. URL模板并行尝试（连续线程池：全部源一次性入队，首个成功即取消其余）
         total_sources = len(self.sources)
         scihub_blocked = threading.Event()  # Sci-Hub验证码标志
-        BATCH_SIZE = 8
-        meta_lock = threading.Lock()  # 保护combined_meta的并发访问
+        template_workers = min(10, max(4, int(self.settings.get("concurrent_downloads", 3)) * 3))
+        src_timeout = self.settings.get("timeout", 20)
+        src_connect_timeout = min(6, max(4, src_timeout // 3))
 
         # 已知对闭源文献必定403的付费墙域名（OpenAlex确认closed时跳过）
         _PAYWALL_DOMAINS = frozenset([
@@ -1959,14 +2152,23 @@ class DOIDownloader:
             """尝试单个下载源，返回 (success, result_dict, scihub_blocked_flag)"""
             if self._stop_flag.is_set():
                 return False, None, False
+            self._wait_if_paused()
             url = source_tmpl.format(doi=quote(doi, safe='/'))
-            domain = re.match(r'https?://([^/]+)', url)
-            site_name = domain.group(1) if domain else url[:40]
+            mdom = re.match(r'https?://([^/]+)', url)
+            site_name = mdom.group(1) if mdom else url[:40]
             # Sci-Hub镜像：一旦遇到验证码，跳过所有后续镜像
             if 'sci-hub' in site_name and scihub_blocked.is_set():
                 return False, None, False
             # OpenAlex确认闭源时，跳过必定403的付费墙域名
             if self._oa_status_cache == "closed" and site_name in _PAYWALL_DOMAINS:
+                return False, None, False
+            # 闭源文献：跳过OA出版商/索引/高校库（合法绿色OA已由OpenAlex/Unpaywall检索），
+            # 保留 Sci-Hub、中文渠道与通用源；状态为 unknown 时不跳过，保证召回
+            if (self._oa_status_cache == "closed" and not self._is_chinese_doi(doi)
+                    and _is_oa_only_host(site_name)):
+                return False, None, False
+            # 域名熔断：本进程内反复超时/被拒的域名直接跳过
+            if domain_circuit_open(url):
                 return False, None, False
             need_login = any(s in url for s in LOGIN_REQUIRED_SITES)
             login_tag = " [需登录]" if need_login else ""
@@ -1982,28 +2184,38 @@ class DOIDownloader:
                 local_session.proxies.update(self.proxies)
 
             try:
-                for attempt in range(max_retries):
+                # 仅对 429/5xx 最多重试1次；401/403/404/网络超时立即返回（重试价值低且拖慢整体）
+                for attempt in range(2):
                     if self._stop_flag.is_set():
                         return False, None, False
                     try:
-                        resp = local_session.get(url, timeout=(src_connect_timeout, src_timeout), allow_redirects=True)
+                        resp = local_session.get(url, timeout=(src_connect_timeout, 10), allow_redirects=True)
+                        final_u = getattr(resp, 'url', url) or url
                         if resp.status_code in (401, 403):
+                            record_domain_outcome(final_u, 'deny')
                             self._log(f"  → {site_name}: 访问被拒绝({resp.status_code})", "info")
                             resp.close()
                             return False, None, False
                         if resp.status_code == 404:
+                            record_domain_outcome(final_u, 'notfound')
                             self._log(f"  → {site_name}: 未找到(404)", "info")
                             resp.close()
                             return False, None, False
                         if resp.status_code == 429:
+                            record_domain_outcome(final_u, 'deny')
                             resp.close()
-                            time.sleep(1)
-                            continue
+                            if attempt == 0:
+                                time.sleep(1)
+                                continue
+                            return False, None, False
+                        if resp.status_code >= 500:
+                            resp.close()
+                            if attempt == 0:
+                                time.sleep(0.5)
+                                continue
+                            return False, None, False
                         if resp.status_code != 200:
                             resp.close()
-                            if attempt < max_retries - 1:
-                                time.sleep(0.3)
-                                continue
                             return False, None, False
 
                         content_type = resp.headers.get('Content-Type', '')
@@ -2011,7 +2223,9 @@ class DOIDownloader:
                         if 'application/pdf' in content_type or 'pdf' in content_type.lower():
                             save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta))
                             ok, size, err = self._save_response_pdf(resp, save_path)
+                            resp.close()
                             if ok:
+                                record_domain_outcome(final_u, 'ok')
                                 return True, {'filepath': save_path, 'size': size,
                                               'source': source_tmpl, 'title': doi}, False
                             return False, None, False
@@ -2020,7 +2234,9 @@ class DOIDownloader:
                         if first_chunk and first_chunk[:5] == b'%PDF-':
                             save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta))
                             ok, size, err = self._save_response_pdf(resp, save_path, first_chunk=first_chunk)
+                            resp.close()
                             if ok:
+                                record_domain_outcome(final_u, 'ok')
                                 return True, {'filepath': save_path, 'size': size,
                                               'source': source_tmpl, 'title': doi}, False
                             return False, None, False
@@ -2034,11 +2250,13 @@ class DOIDownloader:
                             resp.close()
                             return False, None, False
                         if self._is_captcha_page(html, resp.url):
+                            record_domain_outcome(final_u, 'deny')
                             self._log(f"  → {site_name}: 需要人机验证，跳过", "info")
                             sh = 'sci-hub' in site_name
                             resp.close()
                             return False, None, sh
 
+                        record_domain_outcome(final_u, 'ok')
                         pdf_url = self._extract_pdf_url(html, resp.url)
                         page_meta = self._extract_metadata(html)
                         # 记录landing页面
@@ -2082,71 +2300,73 @@ class DOIDownloader:
 
                         self._log(f"  → {site_name}: 找到PDF，下载中...", "info")
                         save_path = os.path.join(save_dir, self._make_filename(doi, combined_meta, page_meta))
-                        ok, size, err = self._download_pdf(pdf_url, save_path, doi, session=local_session)
+                        ok, size, err = self._download_pdf(pdf_url, save_path, doi,
+                                                           session=local_session, retries=1,
+                                                           referer=resp.url)
                         resp.close()
                         if ok:
                             return True, {'filepath': save_path, 'size': size,
                                           'source': source_tmpl, 'page_meta': page_meta}, False
-                        if attempt < max_retries - 1:
-                            time.sleep(0.3)
-                            continue
                         return False, {'page_meta': page_meta}, False
-                    except Exception:
-                        if attempt < max_retries - 1:
-                            time.sleep(0.3)
-                            continue
+                    except Exception as e:
+                        low = str(e).lower()
+                        if any(k in low for k in ('timed out', 'timeout', 'connection', 'curl:',
+                                                 'ssl', 'resolve', 'dns', 'failed to perform',
+                                                 "couldn't connect", 'could not connect')):
+                            record_domain_outcome(url, 'net')
+                        # 网络/解析异常不重试：同域名短时间重试价值低，交由域名熔断与其他源处理
                         return False, None, False
             finally:
-                local_session.close()
+                try:
+                    local_session.close()
+                except Exception:
+                    pass
             return False, None, False
 
-        # 分批并行尝试
-        src_timeout = self.settings.get("timeout", 20)
-        src_connect_timeout = min(8, max(5, src_timeout // 3))
-        for batch_start in range(0, total_sources, BATCH_SIZE):
-            if self._stop_flag.is_set():
-                result.error = "用户取消"
-                return result
-            self._wait_if_paused()
-            batch = self.sources[batch_start:batch_start + BATCH_SIZE]
-            batch_indices = list(range(batch_start + 1, batch_start + 1 + len(batch)))
-            with ThreadPoolExecutor(max_workers=BATCH_SIZE) as ex:
-                futures = {ex.submit(_try_source, src, idx): (src, idx)
-                           for src, idx in zip(batch, batch_indices)}
-                for future in as_completed(futures):
-                    if self._stop_flag.is_set():
-                        for f in futures:
-                            f.cancel()
-                        ex.shutdown(wait=False, cancel_futures=True)
-                        result.error = "用户取消"
-                        return result
-                    try:
-                        success, data, sh_blocked = future.result()
-                        if sh_blocked:
-                            scihub_blocked.set()
-                        if success and data:
-                            result.success = True
-                            result.filepath = data['filepath']
-                            result.file_size = data['size']
-                            result.source_used = data['source']
-                            if not result.title:
-                                result.title = data.get('title', doi)
-                            self._log(f"  ✓ 下载成功！{data['size']/1024:.0f}KB", "success")
-                            return result
-                        if data and 'page_meta' in data:
-                            pm = data['page_meta']
-                            if pm.get('title') and (not combined_meta.get('title') or
-                                len(pm['title']) > len(combined_meta.get('title', ''))):
-                                result.title = pm['title']
-                                combined_meta['title'] = pm['title']
-                            if pm.get('authors'):
-                                result.authors = pm['authors']
-                            if pm.get('year'):
-                                result.year = pm['year']
-                            if pm.get('journal'):
-                                result.journal = pm['journal']
-                    except Exception:
-                        pass
+        # 连续线程池：所有源一次性入队，按完成顺序处理；首个成功/停止即取消未开始任务
+        ex = ThreadPoolExecutor(max_workers=template_workers)
+        future_map = {}
+        try:
+            for idx, src in enumerate(self.sources, 1):
+                if self._stop_flag.is_set():
+                    result.error = "用户取消"
+                    return result
+                future_map[ex.submit(_try_source, src, idx)] = (src, idx)
+
+            for future in as_completed(future_map):
+                if self._stop_flag.is_set():
+                    result.error = "用户取消"
+                    return result
+                try:
+                    success, data, sh_blocked = future.result()
+                except Exception:
+                    continue
+                if sh_blocked:
+                    scihub_blocked.set()
+                if success and data:
+                    result.success = True
+                    result.filepath = data['filepath']
+                    result.file_size = data['size']
+                    result.source_used = data['source']
+                    if not result.title:
+                        result.title = data.get('title', doi)
+                    self._log(f"  ✓ 下载成功！{data['size']/1024:.0f}KB", "success")
+                    return result
+                if data and 'page_meta' in data:
+                    pm = data['page_meta']
+                    if pm.get('title') and (not combined_meta.get('title') or
+                        len(pm['title']) > len(combined_meta.get('title', ''))):
+                        result.title = pm['title']
+                        combined_meta['title'] = pm['title']
+                    if pm.get('authors'):
+                        result.authors = pm['authors']
+                    if pm.get('year'):
+                        result.year = pm['year']
+                    if pm.get('journal'):
+                        result.journal = pm['journal']
+        finally:
+            # 不等待仍在阻塞的慢请求；其session会在请求结束后的finally中自行关闭
+            ex.shutdown(wait=False, cancel_futures=True)
 
         # 根据是否找到landing页面判断失败原因
         if not result.landing_url:
